@@ -1,0 +1,5 @@
+# Place inside your HTTPS site block in /etc/caddy/Caddyfile so Vallum can
+# traverse port 443 via HTTP/1.1 Upgrade: vallum without opening extra ports.
+reverse_proxy /_vallum 127.0.0.1:4433 {
+    flush_interval -1
+}

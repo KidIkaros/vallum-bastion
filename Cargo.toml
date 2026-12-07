@@ -1,0 +1,31 @@
+[package]
+name = "vallum-bastion"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "Apache-2.0"
+authors = ["Ikaros Digital"]
+description = "Post-RSA ephemeral access bastion built on vallum-protocol and origin-crypto-sdk."
+repository = "https://github.com/KidIkaros/vallum-bastion"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+origin-crypto-sdk = { git = "https://github.com/KidIkaros/OriginSDK.git", tag = "v0.14.0", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+vallum-protocol = { git = "https://github.com/KidIkaros/vallum-protocol.git", tag = "v0.1.0", default-features = false, features = ["origin-crypto", "hqc", "ml-kem", "os-rng", "carrier"] }
+webpki-roots = "0.26"
+
+[profile.test]
+opt-level = 2

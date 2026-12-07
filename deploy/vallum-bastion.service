@@ -1,0 +1,30 @@
+[Unit]
+Description=Vallum Post-RSA Ephemeral Access Bastion (Suite 0x0006/0x0007 -> Upstream TCP)
+After=network-online.target ssh.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=buffy
+Group=buffy
+ExecStart=/usr/local/bin/vallum-bastion serve \
+  --listen 0.0.0.0:4433 \
+  --upstream 127.0.0.1:2222 \
+  --suite 0006 \
+  --key /home/buffy/.config/vallum-bastion/server.seed \
+  --ca-pub /home/buffy/.config/vallum-bastion/ca.pub \
+  --grants-dir /home/buffy/.config/vallum-bastion/grants \
+  --revocations /home/buffy/.config/vallum-bastion/revocations.txt \
+  --handshake-timeout 10 \
+  --max-pending 32 \
+  --max-connections 256
+Restart=always
+RestartSec=2s
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
