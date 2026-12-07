@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use vallum_protocol::sans_io::core::handshake::{peer_hint, PEER_HINT_SIZE};
 use vallum_protocol::sans_io::crypto::SignPublicKey;
@@ -221,18 +221,15 @@ impl PeerAuthorizer {
         Ok(hint)
     }
 
-    /// Loads all `.grant` / grant token files in `dir`, validating against `ca_pub` at `now_unix`.
+    /// Loads all grant files in `dir`, verifying each token's CA signature at load time.
     ///
-    /// Expired grant files in `dir` are still retained in memory or skipped? Wait: skipping already-expired
-    /// files at load time avoids failing startup when stale `.grant` files sit in a directory.
-    /// Wait: if a token is malformed or has an *invalid CA signature*, we fail loudly; if it is simply
-    /// expired (`AuthError::Expired`), we still store the `IdentityDocument` so an explicit `Expired`
-    /// rejection is logged if that client tries to connect!
+    /// Hidden/temporary entries (`.name`) are skipped; malformed or forged tokens fail loudly,
+    /// while expired grants remain registered so `authorize` reports [`AuthError::Expired`].
     ///
     /// # Errors
     ///
     /// Returns [`AuthError`] on I/O errors, missing CA public key, malformed tokens, or bad signatures.
-    pub fn load_grants_dir(&mut self, dir: &Path, now_unix: u64) -> Result<usize, AuthError> {
+    pub fn load_grants_dir(&mut self, dir: &Path) -> Result<usize, AuthError> {
         let ca_pub = self
             .ca_pub
             .as_ref()
@@ -264,7 +261,6 @@ impl PeerAuthorizer {
                 }
                 let hint = peer_hint(&self.suite, doc.kem());
                 let label = String::from_utf8_lossy(doc.label()).into_owned();
-                let _ = now_unix;
                 self.grants.insert(
                     hint,
                     GrantEntry {
@@ -385,12 +381,12 @@ pub struct PolicyPaths {
 }
 
 impl PolicyPaths {
-    /// Loads a fresh [`PeerAuthorizer`] snapshot from disk at `now_unix`, failing closed on errors.
+    /// Loads a fresh [`PeerAuthorizer`] snapshot from disk, failing closed on errors.
     ///
     /// # Errors
     ///
     /// Returns [`AuthError`] if reading or parsing any configured policy file fails.
-    pub fn load(&self, now_unix: u64) -> Result<PeerAuthorizer, AuthError> {
+    pub fn load(&self) -> Result<PeerAuthorizer, AuthError> {
         let mut authorizer = PeerAuthorizer::new(self.suite);
         if let Some(ca_pub_path) = &self.ca_pub {
             let ca_line = fs::read_to_string(ca_pub_path)?;
@@ -400,7 +396,7 @@ impl PolicyPaths {
             authorizer.load_pinned_file(peers_path)?;
         }
         if let Some(grants_dir) = &self.grants_dir {
-            authorizer.load_grants_dir(grants_dir, now_unix)?;
+            authorizer.load_grants_dir(grants_dir)?;
         }
         if let Some(rev_path) = &self.revocations {
             if rev_path.exists() {
@@ -409,15 +405,112 @@ impl PolicyPaths {
         }
         Ok(authorizer)
     }
+
+    fn fingerprint(&self) -> Result<PolicyFingerprint, AuthError> {
+        let mut entries = Vec::new();
+        if let Some(ca_pub_path) = &self.ca_pub {
+            entries.push((ca_pub_path.clone(), stamp_path(ca_pub_path)?));
+        }
+        if let Some(peers_path) = &self.peers {
+            entries.push((peers_path.clone(), stamp_path(peers_path)?));
+        }
+        if let Some(grants_dir) = &self.grants_dir {
+            let mut grant_entries = Vec::new();
+            for entry in fs::read_dir(grants_dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| name.starts_with('.'))
+                {
+                    continue;
+                }
+                grant_entries.push((path.clone(), stamp_path(&path)?));
+            }
+            grant_entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries.extend(grant_entries);
+        }
+        if let Some(rev_path) = &self.revocations {
+            if rev_path.exists() {
+                entries.push((rev_path.clone(), stamp_path(rev_path)?));
+            } else {
+                entries.push((rev_path.clone(), FileStamp::Missing));
+            }
+        }
+        Ok(entries)
+    }
 }
 
-/// Authorizer backing either an immutable in-memory table or per-handshake disk reload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FileStamp {
+    Missing,
+    #[cfg(unix)]
+    Unix {
+        dev: u64,
+        ino: u64,
+        size: u64,
+        mtime: i64,
+        mtime_nsec: i64,
+        ctime: i64,
+        ctime_nsec: i64,
+    },
+    #[cfg(not(unix))]
+    Generic {
+        size: u64,
+        modified: Option<std::time::SystemTime>,
+    },
+}
+
+fn stamp_path(path: &Path) -> Result<FileStamp, AuthError> {
+    let meta = fs::metadata(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Ok(FileStamp::Unix {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.size(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(FileStamp::Generic {
+            size: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
+type PolicyFingerprint = Vec<(PathBuf, FileStamp)>;
+
+#[derive(Debug)]
+struct CachedSnapshot {
+    fingerprint: PolicyFingerprint,
+    authorizer: Arc<PeerAuthorizer>,
+}
+
+/// Stat-cached disk policy store backing [`LiveAuthorizer::Dynamic`].
+#[derive(Debug)]
+pub struct CachedPolicy {
+    paths: PolicyPaths,
+    cache: Mutex<Option<CachedSnapshot>>,
+}
+
+/// Authorizer backing either an immutable in-memory table or a stat-cached filesystem store.
 #[derive(Debug, Clone)]
 pub enum LiveAuthorizer {
     /// Immutable in-memory authorizer (useful for tests or static embeds).
     Static(Arc<PeerAuthorizer>),
-    /// Reloads configured policy files from disk on every authorization check.
-    Dynamic(Arc<PolicyPaths>),
+    /// Reloads policy files from disk only when file metadata changes.
+    Dynamic(Arc<CachedPolicy>),
 }
 
 impl From<Arc<PeerAuthorizer>> for LiveAuthorizer {
@@ -433,15 +526,41 @@ impl From<PeerAuthorizer> for LiveAuthorizer {
 }
 
 impl LiveAuthorizer {
-    /// Resolves a current [`PeerAuthorizer`] snapshot (static clone or fresh disk load).
+    /// Constructs a dynamic stat-cached authorizer backed by `paths`.
+    #[must_use]
+    pub fn dynamic(paths: PolicyPaths) -> Self {
+        Self::Dynamic(Arc::new(CachedPolicy {
+            paths,
+            cache: Mutex::new(None),
+        }))
+    }
+
+    /// Resolves a current [`PeerAuthorizer`] snapshot, reloading disk policy when metadata changes.
     ///
     /// # Errors
     ///
-    /// Returns [`AuthError`] if dynamic policy loading fails.
-    pub fn snapshot(&self, now_unix: u64) -> Result<Arc<PeerAuthorizer>, AuthError> {
+    /// Returns [`AuthError`] if dynamic policy inspection or loading fails.
+    pub fn snapshot(&self) -> Result<Arc<PeerAuthorizer>, AuthError> {
         match self {
             Self::Static(authorizer) => Ok(Arc::clone(authorizer)),
-            Self::Dynamic(paths) => Ok(Arc::new(paths.load(now_unix)?)),
+            Self::Dynamic(cached) => {
+                let fp = cached.paths.fingerprint()?;
+                let mut guard = cached
+                    .cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(snapshot) = &*guard {
+                    if snapshot.fingerprint == fp {
+                        return Ok(Arc::clone(&snapshot.authorizer));
+                    }
+                }
+                let loaded = Arc::new(cached.paths.load()?);
+                *guard = Some(CachedSnapshot {
+                    fingerprint: fp,
+                    authorizer: Arc::clone(&loaded),
+                });
+                Ok(loaded)
+            }
         }
     }
 }
@@ -452,7 +571,7 @@ impl AuthorizePeer for LiveAuthorizer {
         hint: &[u8; PEER_HINT_SIZE],
         now_unix: u64,
     ) -> Result<AuthorizedPeer, AuthError> {
-        self.snapshot(now_unix)?.authorize(hint, now_unix)
+        self.snapshot()?.authorize(hint, now_unix)
     }
 }
 

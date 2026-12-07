@@ -17,7 +17,7 @@ use vallum_bastion::agent::{
     bind_agent_socket, connect_via_agent, serve_agent_on_listener, AgentConfig, AgentRequest,
 };
 use vallum_bastion::auth::{issue_grant, AuthError, LiveAuthorizer, PeerAuthorizer, PolicyPaths};
-use vallum_bastion::server::{serve_on_listener, ServeConfig};
+use vallum_bastion::server::{serve_on_listener, Clock, ServeConfig};
 use vallum_bastion::transport::{
     attach_mac1, BastionStream, ConnectOptions, TransportError, MAX_STREAM_CHUNK,
 };
@@ -73,6 +73,7 @@ async fn roundtrip_one_mode(suite: Suite, kem_only: bool) {
         suite,
         local: Arc::clone(&server_id),
         authorizer: LiveAuthorizer::from(authorizer),
+        clock: Clock::system(),
         handshake_timeout: Duration::from_secs(5),
         max_pending_handshakes: 8,
         max_connections: 16,
@@ -212,6 +213,7 @@ async fn slowloris_handshake_times_out() {
         suite,
         local: Arc::clone(&server_id),
         authorizer: LiveAuthorizer::from(authorizer),
+        clock: Clock::system(),
         handshake_timeout: Duration::from_millis(250),
         max_pending_handshakes: 1,
         max_connections: 8,
@@ -471,18 +473,19 @@ async fn live_policy_reload_grant_and_revocation_without_restart() {
     let bastion_addr = listener.local_addr().expect("addr");
     let (tx_stop, rx_stop) = oneshot::channel::<()>();
 
-    let paths = Arc::new(PolicyPaths {
+    let paths = PolicyPaths {
         suite,
         ca_pub: Some(ca_pub_path),
         peers: None,
         grants_dir: Some(grants_dir.clone()),
         revocations: Some(revocations_path.clone()),
-    });
+    };
     let cfg = ServeConfig {
         upstream_addr: echo_addr.to_string(),
         suite,
         local: Arc::clone(&server_id),
-        authorizer: LiveAuthorizer::Dynamic(paths),
+        authorizer: LiveAuthorizer::dynamic(paths),
+        clock: Clock::system(),
         handshake_timeout: Duration::from_secs(5),
         max_pending_handshakes: 8,
         max_connections: 16,
@@ -594,6 +597,7 @@ async fn simulated_connection_flood_preserves_legitimate_access() {
         suite,
         local: Arc::clone(&server_id),
         authorizer: LiveAuthorizer::from(authorizer),
+        clock: Clock::system(),
         handshake_timeout: Duration::from_millis(200),
         max_pending_handshakes: 4,
         max_connections: 32,
@@ -717,18 +721,19 @@ async fn local_agent_orgb2_custody_and_proxy_roundtrip() {
     let bastion_addr = listener.local_addr().expect("addr");
     let (tx_srv_stop, rx_srv_stop) = oneshot::channel::<()>();
 
-    let paths = Arc::new(PolicyPaths {
+    let paths = PolicyPaths {
         suite,
         ca_pub: Some(ca_pub_path),
         peers: None,
         grants_dir: Some(grants_dir),
         revocations: None,
-    });
+    };
     let srv_cfg = ServeConfig {
         upstream_addr: echo_addr.to_string(),
         suite,
         local: Arc::clone(&server_id),
-        authorizer: LiveAuthorizer::Dynamic(paths),
+        authorizer: LiveAuthorizer::dynamic(paths),
+        clock: Clock::system(),
         handshake_timeout: Duration::from_secs(5),
         max_pending_handshakes: 8,
         max_connections: 16,
@@ -758,6 +763,7 @@ async fn local_agent_orgb2_custody_and_proxy_roundtrip() {
                 suite,
                 local: client_id,
                 max_connections: 16,
+                tls_connectors: None,
             },
             async {
                 let _ = rx_ag_stop.await;
@@ -808,5 +814,96 @@ async fn local_agent_orgb2_custody_and_proxy_roundtrip() {
     let _ = tx_srv_stop.send(());
     ag_handle.await.expect("join agent").expect("agent clean");
     srv_handle.await.expect("join srv").expect("srv clean");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn server_injected_clock_enforces_grant_expiry_deterministically() {
+    let dir = std::env::temp_dir().join(format!("vallum-bastion-clock-{}", std::process::id()));
+    let grants_dir = dir.join("grants");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&grants_dir).expect("mkdir grants");
+
+    let suite = Suite::from_id(0x0006).expect("0x0006");
+    let ca_id = StaticIdentity::generate_with_signing(&suite, &[0xa1; 32]).expect("ca");
+    let server_id =
+        Arc::new(StaticIdentity::generate_with_signing(&suite, &[0xa2; 32]).expect("server"));
+    let client_id = StaticIdentity::generate_with_signing(&suite, &[0xa3; 32]).expect("client");
+
+    let issued_at = 1_796_650_000u64;
+    let grant = issue_grant(
+        &suite,
+        &ca_id,
+        &client_id.to_peer(),
+        "clock-test",
+        60,
+        issued_at,
+    )
+    .expect("issue grant");
+    let ca_pub_path = dir.join("ca.pub");
+    std::fs::write(&ca_pub_path, ca_id.to_peer().to_public_line(suite.id())).expect("ca.pub");
+    std::fs::write(grants_dir.join("client.grant"), format!("{grant}\n")).expect("grant");
+
+    let echo_addr = spawn_echo_upstream().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (tx_stop, rx_stop) = oneshot::channel::<()>();
+
+    // Advance simulated clock past not_after (issued_at + 60) via atomic.
+    let now_clock = Arc::new(std::sync::atomic::AtomicU64::new(issued_at + 10));
+    let clock_ref = Arc::clone(&now_clock);
+    let cfg = ServeConfig {
+        upstream_addr: echo_addr.to_string(),
+        suite,
+        local: Arc::clone(&server_id),
+        authorizer: LiveAuthorizer::dynamic(PolicyPaths {
+            suite,
+            ca_pub: Some(ca_pub_path),
+            peers: None,
+            grants_dir: Some(grants_dir),
+            revocations: None,
+        }),
+        clock: Clock::custom(move || Ok(clock_ref.load(std::sync::atomic::Ordering::Relaxed))),
+        handshake_timeout: Duration::from_secs(5),
+        max_pending_handshakes: 8,
+        max_connections: 16,
+        require_mac1: true,
+    };
+    let srv = tokio::spawn(async move {
+        serve_on_listener(listener, cfg, async {
+            let _ = rx_stop.await;
+        })
+        .await
+    });
+
+    // Inside validity window -> succeeds
+    let tcp_ok = TcpStream::connect(addr).await.expect("connect valid");
+    let mut s = BastionStream::connect(
+        tcp_ok,
+        suite,
+        HandshakeConfig::new(suite, &client_id, &server_id.to_peer()),
+        &ConnectOptions::default(),
+    )
+    .await
+    .expect("grant valid under injected clock");
+    s.shutdown().await.expect("shutdown");
+
+    // Advance clock past expiry -> fails deterministically without sleeping
+    now_clock.store(issued_at + 61, std::sync::atomic::Ordering::Relaxed);
+    let tcp_exp = TcpStream::connect(addr).await.expect("connect expired");
+    let res = BastionStream::connect(
+        tcp_exp,
+        suite,
+        HandshakeConfig::new(suite, &client_id, &server_id.to_peer()),
+        &ConnectOptions::default(),
+    )
+    .await;
+    assert!(
+        res.is_err(),
+        "expired grant must fail when injected clock advances"
+    );
+
+    let _ = tx_stop.send(());
+    srv.await.expect("join").expect("clean");
     let _ = std::fs::remove_dir_all(&dir);
 }

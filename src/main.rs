@@ -23,9 +23,9 @@ use vallum_bastion::auth::{
     hint_hex_from_public_line, issue_grant, parse_ca_public_line, verify_grant_token,
     LiveAuthorizer, PolicyPaths,
 };
-use vallum_bastion::server::{serve_on_listener, ServeConfig};
+use vallum_bastion::server::{serve_on_listener, Clock, ServeConfig};
 use vallum_bastion::transport::{
-    dial_bastion, BastionStream, ClientSocket, ConnectOptions, DialConfig,
+    dial_bastion, BastionStream, ClientSocket, ConnectOptions, DialConfig, TlsConnectors,
 };
 use vallum_bastion::vault::{
     derive_identity, generate_seed, load_seed, save_encrypted_seed, save_raw_seed, scrub_bytes,
@@ -478,10 +478,12 @@ async fn cmd_agent(args: AgentArgs) -> Result<(), BoxError> {
         args.ttl
     );
 
+    let tls_connectors = Some(TlsConnectors::webpki_default()?);
     let cfg = AgentConfig {
         suite,
         local,
         max_connections: args.max_connections,
+        tls_connectors,
     };
     let ttl_secs = args.ttl;
     let res = serve_agent_on_listener(listener, cfg, async move {
@@ -658,14 +660,14 @@ async fn cmd_serve(args: ServeArgs) -> Result<(), BoxError> {
         args.kem_only,
     )?);
 
-    let paths = Arc::new(PolicyPaths {
+    let paths = PolicyPaths {
         suite,
         ca_pub: args.ca_pub,
         peers: args.peers,
         grants_dir: args.grants_dir,
         revocations: args.revocations,
-    });
-    let initial = paths.load(current_unix_secs()?)?;
+    };
+    let initial = paths.load()?;
 
     let listener = TcpListener::bind(&args.listen).await?;
     eprintln!(
@@ -682,7 +684,8 @@ async fn cmd_serve(args: ServeArgs) -> Result<(), BoxError> {
         upstream_addr: args.upstream,
         suite,
         local,
-        authorizer: LiveAuthorizer::Dynamic(paths),
+        authorizer: LiveAuthorizer::dynamic(paths),
+        clock: Clock::system(),
         handshake_timeout: Duration::from_secs(args.handshake_timeout),
         max_pending_handshakes: args.max_pending,
         max_connections: args.max_connections,
@@ -713,10 +716,16 @@ async fn connect_client_stream(
     if let Some(host) = args.http_upgrade_host.clone() {
         connect_opts = connect_opts.with_http_upgrade_host(host);
     }
+    let tls_connectors = if args.tls {
+        Some(TlsConnectors::webpki_default()?)
+    } else {
+        None
+    };
     let dial = DialConfig {
         remote: args.remote.clone(),
         tls: args.tls,
         tls_sni: args.tls_sni.clone(),
+        tls_connectors,
         connect_options: connect_opts,
     };
 

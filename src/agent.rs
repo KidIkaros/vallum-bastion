@@ -18,7 +18,7 @@ use tokio::sync::Semaphore;
 use vallum_protocol::{PeerIdentity, StaticIdentity, Suite};
 
 use crate::hex_encode;
-use crate::transport::{dial_bastion, ConnectOptions, DialConfig};
+use crate::transport::{dial_bastion, ConnectOptions, DialConfig, TlsConnectors};
 
 const AGENT_PROTO_TAG: &str = "VAGENT1";
 const MAX_AGENT_HEADER: usize = 16 * 1024;
@@ -59,6 +59,8 @@ pub struct AgentConfig {
     pub local: Arc<StaticIdentity>,
     /// Maximum concurrent proxied sessions served by this agent.
     pub max_connections: usize,
+    /// Optional pre-built TLS connectors injected at startup.
+    pub tls_connectors: Option<TlsConnectors>,
 }
 
 /// Binds a Unix domain socket at `path` with strict `0600` permissions.
@@ -124,8 +126,8 @@ pub async fn serve_agent_on_listener(
 
 /// Connects to a running local agent at `socket_path` and requests a dialed bastion stream.
 ///
-/// Reads only up to the first `\n` reply line so subsequent raw stream bytes (such as the
-/// upstream SSH banner) remain unread on the returned [`UnixStream`].
+/// Uses length-prefixed framing on both the request header and reply line so no bytes of
+/// the subsequent proxied stream (such as the upstream SSH banner) are ever over-read.
 ///
 /// # Errors
 ///
@@ -136,39 +138,21 @@ pub async fn connect_via_agent(
 ) -> io::Result<(UnixStream, AgentConnected)> {
     let header = serialize_request(req)?;
     let mut unix = UnixStream::connect(socket_path).await?;
-    unix.write_all(header.as_bytes()).await?;
-    unix.flush().await?;
-
-    let reply = read_line_exact(&mut unix, MAX_AGENT_REPLY).await?;
-    let trimmed = reply.trim_end_matches(&['\r', '\n'][..]);
-    if let Some(rest) = trimmed.strip_prefix("OK ") {
-        let mut parts = rest.split_whitespace();
-        let suite_hex = parts
-            .next()
-            .ok_or_else(|| io::Error::other("malformed agent OK suite"))?;
-        let tr_prefix = parts
-            .next()
-            .ok_or_else(|| io::Error::other("malformed agent OK transcript"))?;
-        let suite_id = u16::from_str_radix(suite_hex, 16)
-            .map_err(|err| io::Error::other(format!("invalid agent suite hex: {err}")))?;
-        return Ok((
-            unix,
-            AgentConnected {
-                suite_id,
-                transcript_prefix: tr_prefix.to_owned(),
-            },
-        ));
-    }
-    if let Some(reason) = trimmed.strip_prefix("ERR ") {
-        return Err(io::Error::other(reason.to_owned()));
-    }
-    Err(io::Error::other(format!(
-        "unexpected agent reply: {trimmed}"
-    )))
+    write_framed(&mut unix, header.as_bytes(), MAX_AGENT_HEADER).await?;
+    let reply = read_framed(&mut unix, MAX_AGENT_REPLY).await?;
+    let connected = parse_agent_reply(&reply)?;
+    Ok((unix, connected))
 }
 
 async fn handle_agent_client(mut unix: UnixStream, config: Arc<AgentConfig>) -> io::Result<()> {
-    let req = match read_request(&mut unix).await {
+    let raw_req = match read_framed(&mut unix, MAX_AGENT_HEADER).await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let _ = write_agent_err(&mut unix, &err.to_string()).await;
+            return Err(err);
+        }
+    };
+    let req = match parse_agent_header(&raw_req) {
         Ok(r) => r,
         Err(err) => {
             let _ = write_agent_err(&mut unix, &err.to_string()).await;
@@ -201,6 +185,7 @@ async fn handle_agent_client(mut unix: UnixStream, config: Arc<AgentConfig>) -> 
         remote: req.remote,
         tls: req.tls,
         tls_sni: req.tls_sni,
+        tls_connectors: config.tls_connectors.clone(),
         connect_options: connect_opts,
     };
 
@@ -216,12 +201,43 @@ async fn handle_agent_client(mut unix: UnixStream, config: Arc<AgentConfig>) -> 
 
     let tr_prefix = hex_encode(&bastion.channel().transcript()[..8]);
     let ok_line = format!("OK {:04x} {tr_prefix}\n", config.suite.id());
-    unix.write_all(ok_line.as_bytes()).await?;
-    unix.flush().await?;
+    write_framed(&mut unix, ok_line.as_bytes(), MAX_AGENT_REPLY).await?;
 
     let _ = tokio::io::copy_bidirectional_with_sizes(&mut unix, &mut bastion, 64 * 1024, 64 * 1024)
         .await?;
     Ok(())
+}
+
+async fn write_framed(unix: &mut UnixStream, payload: &[u8], max_len: usize) -> io::Result<()> {
+    if payload.len() > max_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("agent frame {} bytes exceeds {max_len}", payload.len()),
+        ));
+    }
+    let len = u16::try_from(payload.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "agent frame exceeds u16"))?;
+    let mut framed = Vec::with_capacity(2 + payload.len());
+    framed.extend_from_slice(&len.to_be_bytes());
+    framed.extend_from_slice(payload);
+    unix.write_all(&framed).await?;
+    unix.flush().await
+}
+
+async fn read_framed(unix: &mut UnixStream, max_len: usize) -> io::Result<String> {
+    let mut len_buf = [0u8; 2];
+    unix.read_exact(&mut len_buf).await?;
+    let len = usize::from(u16::from_be_bytes(len_buf));
+    if len == 0 || len > max_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid agent frame length {len} (max {max_len})"),
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    unix.read_exact(&mut buf).await?;
+    String::from_utf8(buf)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 agent frame"))
 }
 
 async fn write_agent_err(unix: &mut UnixStream, msg: &str) -> io::Result<()> {
@@ -230,8 +246,7 @@ async fn write_agent_err(unix: &mut UnixStream, msg: &str) -> io::Result<()> {
         .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
         .collect();
     let line = format!("ERR {single_line}\n");
-    unix.write_all(line.as_bytes()).await?;
-    unix.flush().await
+    write_framed(unix, line.as_bytes(), MAX_AGENT_REPLY).await
 }
 
 fn serialize_request(req: &AgentRequest) -> io::Result<String> {
@@ -256,7 +271,6 @@ fn serialize_request(req: &AgentRequest) -> io::Result<String> {
     if let Some(host) = &req.http_upgrade_host {
         out.push_str(&format!("http_upgrade_host={host}\n"));
     }
-    out.push('\n');
     if out.len() > MAX_AGENT_HEADER {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -276,32 +290,7 @@ fn validate_single_line(field: &str, value: &str) -> io::Result<()> {
     Ok(())
 }
 
-async fn read_request(unix: &mut UnixStream) -> io::Result<AgentRequest> {
-    // Read byte-by-byte until `\n\n` so payload bytes after the header are never over-read.
-    let mut buf = Vec::with_capacity(256);
-    let mut byte = [0u8; 1];
-    loop {
-        let n = unix.read(&mut byte).await?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "EOF while reading agent header",
-            ));
-        }
-        buf.push(byte[0]);
-        if buf.ends_with(b"\n\n") {
-            break;
-        }
-        if buf.len() >= MAX_AGENT_HEADER {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "agent header exceeded 16 KiB limit",
-            ));
-        }
-    }
-
-    let text = std::str::from_utf8(&buf)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 agent header"))?;
+fn parse_agent_header(text: &str) -> io::Result<AgentRequest> {
     let mut lines = text.lines();
     let proto = lines.next().unwrap_or_default();
     if proto != AGENT_PROTO_TAG {
@@ -356,28 +345,74 @@ async fn read_request(unix: &mut UnixStream) -> io::Result<AgentRequest> {
     })
 }
 
-async fn read_line_exact(unix: &mut UnixStream, max_len: usize) -> io::Result<String> {
-    let mut buf = Vec::with_capacity(64);
-    let mut byte = [0u8; 1];
-    loop {
-        let n = unix.read(&mut byte).await?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "EOF waiting for agent reply",
-            ));
-        }
-        buf.push(byte[0]);
-        if byte[0] == b'\n' {
-            break;
-        }
-        if buf.len() >= max_len {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "agent reply line too long",
-            ));
-        }
+fn parse_agent_reply(reply: &str) -> io::Result<AgentConnected> {
+    let trimmed = reply.trim_end_matches(&['\r', '\n'][..]);
+    if let Some(rest) = trimmed.strip_prefix("OK ") {
+        let mut parts = rest.split_whitespace();
+        let suite_hex = parts
+            .next()
+            .ok_or_else(|| io::Error::other("malformed agent OK suite"))?;
+        let tr_prefix = parts
+            .next()
+            .ok_or_else(|| io::Error::other("malformed agent OK transcript"))?;
+        let suite_id = u16::from_str_radix(suite_hex, 16)
+            .map_err(|err| io::Error::other(format!("invalid agent suite hex: {err}")))?;
+        return Ok(AgentConnected {
+            suite_id,
+            transcript_prefix: tr_prefix.to_owned(),
+        });
     }
-    String::from_utf8(buf)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 agent reply"))
+    if let Some(reason) = trimmed.strip_prefix("ERR ") {
+        return Err(io::Error::other(reason.to_owned()));
+    }
+    Err(io::Error::other(format!(
+        "unexpected agent reply: {trimmed}"
+    )))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_header_roundtrips_and_rejects_injection_or_missing_fields() {
+        let req = AgentRequest {
+            remote: "wingman.gold:443".to_owned(),
+            server_pub_line: "vallum1:0007:abcd:ef01".to_owned(),
+            tls: true,
+            tls_sni: Some("wingman.gold".to_owned()),
+            http_upgrade_host: Some("wingman.gold".to_owned()),
+            require_mac1: true,
+        };
+        let wire = serialize_request(&req).expect("serialize");
+        let parsed = parse_agent_header(&wire).expect("parse");
+        assert_eq!(parsed.remote, req.remote);
+        assert_eq!(parsed.server_pub_line, req.server_pub_line);
+        assert!(parsed.tls);
+        assert_eq!(parsed.tls_sni, req.tls_sni);
+        assert_eq!(parsed.http_upgrade_host, req.http_upgrade_host);
+        assert!(parsed.require_mac1);
+
+        let mut bad = req.clone();
+        bad.remote = "wingman.gold:443\ntls=0".to_owned();
+        assert!(serialize_request(&bad).is_err(), "CRLF injection must fail");
+
+        assert!(parse_agent_header("WRONG\nremote=a\n").is_err());
+        assert!(parse_agent_header("VAGENT1\nremote=a\n").is_err());
+        assert!(parse_agent_header("VAGENT1\nserver_pub=x\n").is_err());
+    }
+
+    #[test]
+    fn agent_reply_parses_ok_err_and_rejects_garbage() {
+        let ok = parse_agent_reply("OK 0007 deadbeef01234567\n").expect("OK reply");
+        assert_eq!(ok.suite_id, 0x0007);
+        assert_eq!(ok.transcript_prefix, "deadbeef01234567");
+
+        let err = parse_agent_reply("ERR bad key\n").expect_err("ERR reply");
+        assert!(err.to_string().contains("bad key"));
+
+        assert!(parse_agent_reply("WAT").is_err());
+        assert!(parse_agent_reply("OK zzzz abc").is_err());
+    }
 }

@@ -2,6 +2,7 @@
 
 //! Bounded-concurrency, handshake-timeout-hardened bastion accept loop.
 
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -16,6 +17,54 @@ use crate::auth::LiveAuthorizer;
 use crate::transport::{BastionStream, TransportError};
 use crate::{current_unix_secs, hex_encode};
 
+/// Wall-clock time source for bastion grant validity checks.
+#[derive(Clone)]
+pub struct Clock(Arc<dyn Fn() -> Result<u64, String> + Send + Sync>);
+
+impl fmt::Debug for Clock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Clock(..)")
+    }
+}
+
+impl Default for Clock {
+    fn default() -> Self {
+        Self::system()
+    }
+}
+
+impl Clock {
+    /// Uses the host system clock (`current_unix_secs`).
+    #[must_use]
+    pub fn system() -> Self {
+        Self(Arc::new(current_unix_secs))
+    }
+
+    /// Always returns a fixed UNIX timestamp (useful for deterministic expiry tests).
+    #[must_use]
+    pub fn fixed(unix_secs: u64) -> Self {
+        Self(Arc::new(move || Ok(unix_secs)))
+    }
+
+    /// Injects a custom clock callback.
+    #[must_use]
+    pub fn custom<F>(f: F) -> Self
+    where
+        F: Fn() -> Result<u64, String> + Send + Sync + 'static,
+    {
+        Self(Arc::new(f))
+    }
+
+    /// Reads the current UNIX timestamp in seconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string if the underlying clock fails.
+    pub fn now_unix(&self) -> Result<u64, String> {
+        (self.0)()
+    }
+}
+
 /// Configuration for [`serve_on_listener`].
 #[derive(Debug, Clone)]
 pub struct ServeConfig {
@@ -27,6 +76,8 @@ pub struct ServeConfig {
     pub local: Arc<StaticIdentity>,
     /// Peer authorization engine (revocations + CA grants + pinned keys).
     pub authorizer: LiveAuthorizer,
+    /// Clock source used when checking grant validity windows.
+    pub clock: Clock,
     /// Maximum allowed time for the 3-message handshake before closing.
     pub handshake_timeout: Duration,
     /// Maximum concurrent in-flight handshakes (guards CPU/KEM work).
@@ -90,7 +141,7 @@ async fn handle_connection(
     hs_permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let _ = tcp.set_nodelay(true);
-    let now_unix = current_unix_secs().map_err(io::Error::other)?;
+    let now_unix = config.clock.now_unix().map_err(io::Error::other)?;
     let client_id = remote.ip().to_string();
 
     let accept_fut = BastionStream::accept_with_authorizer(

@@ -27,10 +27,10 @@ pub use auth::{
     issue_grant, verify_grant_token, AuthError, AuthorizePeer, AuthorizedPeer, LiveAuthorizer,
     PeerAuthorizer, PolicyPaths,
 };
-pub use server::{serve_on_listener, ServeConfig};
+pub use server::{serve_on_listener, Clock, ServeConfig};
 pub use transport::{
     attach_mac1, dial_bastion, verify_mac1, AuthenticatedSession, BastionStream, ClientSocket,
-    ConnectOptions, DialConfig, TransportError, MAX_STREAM_CHUNK,
+    ConnectOptions, DialConfig, TlsConnectors, TransportError, MAX_STREAM_CHUNK,
 };
 pub use vallum_protocol::Suite;
 

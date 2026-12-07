@@ -6,7 +6,7 @@
 use core::fmt;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{ready, Context, Poll};
 
 use rustls_pki_types::ServerName;
@@ -115,6 +115,63 @@ impl AsyncWrite for ClientSocket {
     }
 }
 
+/// Pre-built TLS client connectors cached for outbound `:443` Caddy traversal.
+#[derive(Clone)]
+pub struct TlsConnectors {
+    default: tokio_rustls::TlsConnector,
+    http11: tokio_rustls::TlsConnector,
+}
+
+impl fmt::Debug for TlsConnectors {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TlsConnectors { webpki_roots: true }")
+    }
+}
+
+impl TlsConnectors {
+    /// Builds default (`h2` + `http/1.1`) and HTTP/1.1-ALPN TLS client connectors from `webpki_roots`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if the underlying TLS configuration fails to initialize.
+    pub fn webpki_default() -> Result<Self, io::Error> {
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        // Outer TLS is strictly stealth carrier framing for Caddy; Vallum handles PQ security inside.
+        #[allow(deprecated)]
+        let crypto_provider = Arc::new(rustls::crypto::ring::default_provider());
+        let base_cfg = rustls::ClientConfig::builder_with_provider(crypto_provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|err| io::Error::other(format!("TLS config error: {err}")))?
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        let mut http11_cfg = base_cfg.clone();
+        // HTTP/1.1 Upgrade: vallum requires ALPN http/1.1 rather than h2.
+        http11_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(Self {
+            default: tokio_rustls::TlsConnector::from(Arc::new(base_cfg)),
+            http11: tokio_rustls::TlsConnector::from(Arc::new(http11_cfg)),
+        })
+    }
+
+    fn for_upgrade(&self, use_http11: bool) -> &tokio_rustls::TlsConnector {
+        if use_http11 {
+            &self.http11
+        } else {
+            &self.default
+        }
+    }
+}
+
+fn shared_webpki_connectors() -> Result<&'static TlsConnectors, io::Error> {
+    static CACHE: OnceLock<TlsConnectors> = OnceLock::new();
+    if let Some(existing) = CACHE.get() {
+        return Ok(existing);
+    }
+    let created = TlsConnectors::webpki_default()?;
+    Ok(CACHE.get_or_init(|| created))
+}
+
 /// Dialer configuration for connecting to a remote Vallum bastion endpoint.
 #[derive(Debug, Clone)]
 pub struct DialConfig {
@@ -124,6 +181,8 @@ pub struct DialConfig {
     pub tls: bool,
     /// Override TLS SNI server name (defaults to `http_upgrade_host` or `remote` host).
     pub tls_sni: Option<String>,
+    /// Optional pre-built TLS connectors injected by the composition root.
+    pub tls_connectors: Option<TlsConnectors>,
     /// Handshake and HTTP Upgrade options passed to [`BastionStream::connect`].
     pub connect_options: ConnectOptions,
 }
@@ -176,21 +235,11 @@ pub async fn dial_bastion(
             (None, Some(host)) => host.clone(),
             (None, None) => extract_host_from_remote(&dial.remote)?,
         };
-        let mut root_store = rustls::RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        // Outer TLS is strictly stealth carrier framing for Caddy; Vallum handles PQ security inside.
-        #[allow(deprecated)]
-        let crypto_provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut tls_cfg = rustls::ClientConfig::builder_with_provider(crypto_provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|err| io::Error::other(format!("TLS config error: {err}")))?
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        if dial.connect_options.http_upgrade_host.is_some() {
-            // HTTP/1.1 Upgrade: vallum requires ALPN http/1.1 rather than h2.
-            tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-        }
-        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+        let connectors = match &dial.tls_connectors {
+            Some(injected) => injected,
+            None => shared_webpki_connectors()?,
+        };
+        let connector = connectors.for_upgrade(dial.connect_options.http_upgrade_host.is_some());
         let server_name = ServerName::try_from(sni).map_err(|err| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -722,5 +771,82 @@ async fn read_frame<T: AsyncRead + AsyncWrite + Unpin>(
             };
         }
         reader.push(&chunk[..n]);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use tokio::io::duplex;
+
+    #[tokio::test]
+    async fn http_upgrade_101_accepts_and_preserves_trailing_bytes() {
+        let (mut client, mut server) = duplex(8192);
+        let framed_tail = frame(b"hello").expect("frame");
+        let mut payload =
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: vallum\r\n\r\n"
+                .to_vec();
+        payload.extend_from_slice(&framed_tail);
+
+        tokio::spawn(async move {
+            let _ = server.write_all(&payload).await;
+        });
+
+        let mut reader = FrameReader::new();
+        read_http_upgrade_101(&mut client, &mut reader)
+            .await
+            .expect("101 upgrade succeeds");
+        let recovered = reader
+            .next_frame()
+            .expect("valid frame")
+            .expect("pipelined frame preserved");
+        assert_eq!(recovered, b"hello");
+    }
+
+    #[tokio::test]
+    async fn http_upgrade_rejects_non_101_oversized_and_eof() {
+        // 1) Non-101 HTTP response rejected cleanly
+        let (mut c1, mut s1) = duplex(1024);
+        tokio::spawn(async move {
+            let _ = s1
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        });
+        let mut r1 = FrameReader::new();
+        let err = read_http_upgrade_101(&mut c1, &mut r1)
+            .await
+            .expect_err("502 must fail");
+        assert!(err.to_string().contains("502"), "unexpected error: {err}");
+
+        // 2) Oversized prelude rejected with FrameError::BadUpgrade
+        let (mut c2, mut s2) = duplex(8192);
+        tokio::spawn(async move {
+            let oversized = vec![b'A'; MAX_HTTP_PRELUDE + 32];
+            let _ = s2.write_all(&oversized).await;
+        });
+        let mut r2 = FrameReader::new();
+        let err = read_http_upgrade_101(&mut c2, &mut r2)
+            .await
+            .expect_err("oversized prelude must fail");
+        assert!(
+            matches!(err, TransportError::Frame(FrameError::BadUpgrade)),
+            "expected BadUpgrade, got {err:?}"
+        );
+
+        // 3) Premature EOF before \r\n\r\n returns UnexpectedEof
+        let (mut c3, mut s3) = duplex(1024);
+        tokio::spawn(async move {
+            let _ = s3.write_all(b"HTTP/1.1 101 Switching").await;
+            let _ = s3.shutdown().await;
+        });
+        let mut r3 = FrameReader::new();
+        let err = read_http_upgrade_101(&mut c3, &mut r3)
+            .await
+            .expect_err("partial EOF must fail");
+        assert!(
+            matches!(err, TransportError::UnexpectedEof),
+            "expected UnexpectedEof, got {err:?}"
+        );
     }
 }
